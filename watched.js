@@ -3,11 +3,11 @@
  *
  * Adds a "Mark as watched" item to card and file context menus,
  * plus a "Mark as watched" button on the full card page.
- * Includes a targeted action for updating matching orphaned timeline records
- * and pushing the result back to the sync server (kinohub.uk / Lampac / CUB).
+ * Includes merge for orphan timeline records and a real push to
+ * kinohub.uk /timecode/set (same format as official timecode.js).
  *
  * ES5 only, for old Tizen / WebOS TV browsers.
- * Version: 1.3.0 — orphan merge → 100% + server push
+ * Version: 1.4.0 — kinohub-compatible orphan server push
  */
 (function () {
     'use strict';
@@ -22,6 +22,7 @@
     var WINDOW = 600;
     var WINDOW_ASYNC = 8000;
     var FALLBACK_DELAY = 1200;
+    var SERVER = 'https://kinohub.uk/';
 
     var TXT = {
         uk: {
@@ -34,8 +35,8 @@
             one: 'Позначено як переглянуте',
             fail: 'Не вдалося отримати список серій',
             merge_none: 'Не знайдено відповідних зайвих таймкодів',
-            merge_done: 'Таймкод оновлено (локально + сервер)',
-            merge_local: 'Локальний таймкод оновлено (сервер не підтверджено)'
+            merge_done: 'Таймкод 100% надіслано на сервер',
+            merge_local: 'Локально 100%, сервер не прийняв (див. консоль)'
         },
         ru: {
             mark: 'Отметить как просмотренное',
@@ -47,8 +48,8 @@
             one: 'Отмечено как просмотренное',
             fail: 'Не удалось получить список серий',
             merge_none: 'Подходящих лишних таймкодов не найдено',
-            merge_done: 'Таймкод обновлён (локально + сервер)',
-            merge_local: 'Локальный таймкод обновлён (сервер не подтверждён)'
+            merge_done: 'Таймкод 100% отправлен на сервер',
+            merge_local: 'Локально 100%, сервер не принял (см. консоль)'
         },
         en: {
             mark: 'Mark as watched',
@@ -60,8 +61,8 @@
             one: 'Marked as watched',
             fail: 'Could not load the episode list',
             merge_none: 'No matching extra timecodes found',
-            merge_done: 'Timecode updated (local + server)',
-            merge_local: 'Local timecode updated (server not confirmed)'
+            merge_done: 'Timecode 100% sent to server',
+            merge_local: 'Local 100%, server rejected (see console)'
         }
     };
 
@@ -88,146 +89,184 @@
         return runtime > 0 ? Math.round(runtime * 60) : 0;
     }
 
-    /**
-     * Push timeline record to sync server so orphan 100% survives the next dump/changelog.
-     * Tries several paths used by CUB / Lampac / kinohub.uk.
-     */
-    function pushTimecodeToServer(params, onDone) {
+    function lampacUid() {
+        var uid = '';
+        try { uid = Lampa.Storage.get('lampac_unic_id', ''); } catch (e) {}
+        if (!uid) {
+            try {
+                uid = Lampa.Utils.uid(8).toLowerCase();
+                Lampa.Storage.set('lampac_unic_id', uid);
+            } catch (e2) {}
+        }
+        return uid || '';
+    }
+
+    function profileId() {
+        try {
+            var manual = Lampa.Storage.get('lampac_profile_id', '');
+            if (manual !== '' && manual !== 0) return String(manual);
+        } catch (e) {}
+        try {
+            var permit = Lampa.Account && Lampa.Account.Permit;
+            if (!permit || !permit.sync) return '';
+            var profile = permit.account && permit.account.profile;
+            if (!profile || !profile.id || profile.main) return '';
+            return String(profile.id);
+        } catch (e2) { return ''; }
+    }
+
+    function identityFromCard(card, season, episode) {
+        if (!card || !card.id) return null;
+        var id = parseInt(card.id, 10);
+        if (!id) return null;
+        var isTv = !!(card.original_name || card.name || card.number_of_seasons || card.first_air_date);
+        if (!isTv) return { identity: 'movie-' + id, card: id + '_movie' };
+        var s = parseInt(season, 10);
+        var e = parseInt(episode, 10);
+        if (isNaN(s) || isNaN(e) || s < 0 || e < 1) return null;
+        return { identity: 'tv-' + id + '-s' + s + 'e' + e, card: id + '_tv' };
+    }
+
+    function identityFromMeta(meta) {
+        if (!meta) return null;
+        if (meta.card && typeof meta.card === 'string') {
+            var link = /^(movie|tv)_(\d+)$/.exec(meta.card);
+            if (link) {
+                if (link[1] === 'movie') return { identity: 'movie-' + link[2], card: link[2] + '_movie' };
+                var s = parseInt(meta.season, 10);
+                var e = parseInt(meta.episode, 10);
+                if (!isNaN(s) && !isNaN(e)) {
+                    return { identity: 'tv-' + link[2] + '-s' + s + 'e' + e, card: link[2] + '_tv' };
+                }
+            }
+        }
+        if (meta.card && typeof meta.card === 'object') {
+            return identityFromCard(meta.card, meta.season, meta.episode);
+        }
+        return null;
+    }
+
+    function setUrl() {
+        var url = SERVER + 'timecode/set';
+        var account = {};
+        try { account = Lampa.Storage.get('account', '{}') || {}; } catch (e) {}
+        if (account.email) {
+            url = Lampa.Utils.addUrlComponent(url, 'account_email=' + encodeURIComponent(account.email));
+        } else {
+            url = Lampa.Utils.addUrlComponent(url, 'uid=' + encodeURIComponent(lampacUid()));
+        }
+        var pid = profileId();
+        if (pid) url = Lampa.Utils.addUrlComponent(url, 'profile_id=' + encodeURIComponent(pid));
+        try {
+            var connectionId = window.lwsEvent && window.lwsEvent.connectionId;
+            if (connectionId) url = Lampa.Utils.addUrlComponent(url, 'connectionId=' + encodeURIComponent(connectionId));
+        } catch (e2) {}
+        return url;
+    }
+
+    function pushRowToKinohub(row, onDone) {
         var done = typeof onDone === 'function' ? onDone : function () {};
-        var payload = {
-            hash: params.hash,
-            percent: Number(params.percent) || 100,
-            time: Number(params.time) || 0,
-            duration: Number(params.duration) || Number(params.time) || 0,
-            profile: params.profile
+        if (!row || !row.hash) return done(false);
+
+        var body = JSON.stringify({ rows: [row] });
+        var url = setUrl();
+
+        try { console.log('mark_watched push', url, row); } catch (e) {}
+
+        function ok(text) {
+            try { console.log('mark_watched server response', text); } catch (e) {}
+            var good = true;
+            try {
+                var j = typeof text === 'string' ? JSON.parse(text) : text;
+                if (j && j.success === false) good = false;
+                if (j && j.accsdb) good = false;
+            } catch (e2) {}
+            done(good);
+        }
+
+        function fail(err) {
+            try { console.warn('mark_watched push failed', err); } catch (e) {}
+            done(false);
+        }
+
+        try {
+            if (window.$ && $.ajax) {
+                $.ajax({
+                    url: url,
+                    type: 'POST',
+                    contentType: 'application/json',
+                    data: body,
+                    success: function (data) { ok(typeof data === 'string' ? data : JSON.stringify(data || {})); },
+                    error: function (xhr) { fail(xhr && xhr.status); }
+                });
+                return;
+            }
+        } catch (e) {}
+
+        try {
+            if (typeof fetch === 'function') {
+                fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
+                    body: body
+                }).then(function (r) {
+                    return r.text().then(function (txt) {
+                        if (r.status >= 200 && r.status < 300) ok(txt);
+                        else fail(r.status);
+                    });
+                }).catch(fail);
+                return;
+            }
+        } catch (e2) {}
+
+        try {
+            if (Lampa.Reguest) {
+                var net = new Lampa.Reguest();
+                net.silent(url, function (json) {
+                    ok(typeof json === 'string' ? json : JSON.stringify(json || {}));
+                }, function () { fail('reguest'); }, body);
+                return;
+            }
+        } catch (e3) {}
+
+        fail('no http');
+    }
+
+    function buildRow(hash, percent, time, duration, identity, watchedAt) {
+        var row = {
+            hash: String(hash),
+            position: Number(time) || 0,
+            duration: Number(duration) || 0,
+            percent: Number(percent) || 0,
+            watched_at: watchedAt || Date.now()
         };
-        var pushed = false;
-
-        // 1) CUB Account.Timeline.send
-        try {
-            if (Lampa.Account && Lampa.Account.Timeline && typeof Lampa.Account.Timeline.send === 'function') {
-                Lampa.Account.Timeline.send(payload);
-                pushed = true;
-            }
-        } catch (e) {}
-
-        // 2) CUB / premium socket
-        try {
-            if (!payload.received && Lampa.Account && typeof Lampa.Account.hasPremium === 'function' && Lampa.Account.hasPremium()) {
-                if (Lampa.Socket && typeof Lampa.Socket.send === 'function') {
-                    Lampa.Socket.send('timeline', { params: payload });
-                    pushed = true;
-                }
-            }
-        } catch (e) {}
-
-        // 3) Lampac / kinohub: POST /timecode/set (JSON, one record or { rows })
-        function postJson(url, body, cb) {
-            try {
-                if (typeof fetch === 'function') {
-                    fetch(url, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        credentials: 'include',
-                        body: JSON.stringify(body)
-                    }).then(function (r) {
-                        return r.text().then(function (txt) {
-                            cb(null, r.status, txt);
-                        });
-                    }).catch(function (err) { cb(err); });
-                    return;
-                }
-            } catch (e) {}
-            try {
-                if (Lampa.Reguest && typeof Lampa.Reguest.silent === 'function') {
-                    Lampa.Reguest.silent(url, function (json) {
-                        cb(null, 200, typeof json === 'string' ? json : JSON.stringify(json || {}));
-                    }, function () {
-                        cb(new Error('request failed'));
-                    }, body);
-                    return;
-                }
-            } catch (e) {}
-            cb(new Error('no http client'));
+        if (identity) {
+            row.id = identity.identity;
+            row.card = identity.card;
         }
-
-        var origins = [];
-        try {
-            if (window.location && window.location.origin) origins.push(window.location.origin);
-        } catch (e) {}
-        // common kinohub / lampac hosts if UI is served elsewhere
-        origins.push('https://kinohub.uk');
-        origins.push('https://my.kinohub.uk');
-
-        var seen = {};
-        var pending = 0;
-        var anyOk = pushed;
-
-        function finishOne(err, status, text) {
-            pending--;
-            if (!err && status >= 200 && status < 300) {
-                anyOk = true;
-                try {
-                    var j = typeof text === 'string' ? JSON.parse(text) : text;
-                    if (j && j.success === false) anyOk = anyOk; // keep previous true if socket already pushed
-                } catch (e) {}
-            }
-            if (pending <= 0) done(anyOk);
-        }
-
-        for (var i = 0; i < origins.length; i++) {
-            var origin = origins[i];
-            if (!origin || seen[origin]) continue;
-            seen[origin] = true;
-
-            pending++;
-            postJson(origin + '/timecode/set', payload, finishOne);
-
-            pending++;
-            postJson(origin + '/timecode/set', { rows: [payload] }, finishOne);
-
-            // legacy web client shape: card_id + id + data (hash as both when orphan)
-            try {
-                var formUrl = origin + '/timecode/add?card_id=' + encodeURIComponent(String(payload.hash));
-                var formBody = 'id=' + encodeURIComponent(String(payload.hash)) +
-                    '&data=' + encodeURIComponent(JSON.stringify({
-                        percent: payload.percent,
-                        time: payload.time,
-                        duration: payload.duration,
-                        profile: payload.profile
-                    }));
-                pending++;
-                if (typeof fetch === 'function') {
-                    fetch(formUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                        credentials: 'include',
-                        body: formBody
-                    }).then(function (r) {
-                        return r.text().then(function (txt) { finishOne(null, r.status, txt); });
-                    }).catch(function (err) { finishOne(err); });
-                } else {
-                    finishOne(new Error('no fetch'));
-                }
-            } catch (e) {
-                pending--;
-            }
-        }
-
-        if (pending <= 0) done(anyOk);
+        return row;
     }
 
     function setWatched(hash, meta, runtime) {
         var v = Lampa.Timeline.view(hash, meta);
         var duration = Number(v.duration) || runtimeSeconds(runtime) || 0;
-        var params = { hash: hash, percent: 100, time: duration, duration: duration, profile: v.profile };
+        var params = {
+            hash: hash,
+            percent: 100,
+            time: duration,
+            duration: duration,
+            profile: v.profile
+        };
         if (meta && meta.card) {
             params.card = meta.card;
             if (typeof meta.season !== 'undefined') params.season = meta.season;
             if (typeof meta.episode !== 'undefined') params.episode = meta.episode;
         }
         Lampa.Timeline.update(params);
-        pushTimecodeToServer(params);
+
+        var identity = identityFromMeta(meta);
+        pushRowToKinohub(buildRow(hash, 100, duration, duration, identity));
     }
 
     function timeText(seconds) {
@@ -253,7 +292,15 @@
             if (Math.abs(duration - referenceDuration) > tolerance) continue;
             var percent = Number(road.percent) || 0;
             if (Number(source.percent) <= percent) continue;
-            result.push({ hash: key, road: road, source: source, meta: meta, duration: duration, label: label || '' });
+            result.push({
+                hash: key,
+                road: road,
+                source: source,
+                meta: meta,
+                duration: duration,
+                label: label || '',
+                sourceHash: hash
+            });
         }
         return result;
     }
@@ -272,7 +319,7 @@
         var items = list.map(function (item) {
             var label = item.label ? item.label + ' · ' : '';
             return {
-                title: label + (Number(item.road.percent) || 0) + '% → 100% · ' + timeText(item.duration) + ' · #' + item.hash.slice(0, 8),
+                title: label + (Number(item.road.percent) || 0) + '% → 100% · ' + timeText(item.duration) + ' · #' + String(item.hash).slice(0, 8),
                 merge_item: item
             };
         });
@@ -288,7 +335,6 @@
                     onSelect: function (answer) {
                         if (!answer || !answer.yes) return;
 
-                        // Force 100% so the orphan leaves "continue watching" on the server.
                         var duration = Number(item.road.duration) || item.duration;
                         var percent = 100;
                         var time = duration;
@@ -299,6 +345,16 @@
                             duration: duration,
                             profile: item.road.profile
                         };
+
+                        var identity = identityFromMeta(item.meta);
+                        if (identity) {
+                            params.card = identity.card.indexOf('_tv') !== -1
+                                ? 'tv_' + identity.card.replace('_tv', '')
+                                : 'movie_' + identity.card.replace('_movie', '');
+                            if (item.meta && typeof item.meta.season !== 'undefined') params.season = item.meta.season;
+                            if (item.meta && typeof item.meta.episode !== 'undefined') params.episode = item.meta.episode;
+                        }
+
                         Lampa.Timeline.update(params);
 
                         var updated = null;
@@ -306,10 +362,13 @@
                             var stored = Lampa.Storage.get(Lampa.Timeline.filename(), {}) || {};
                             updated = stored[item.hash];
                         } catch (e) {}
-
                         var localOk = updated && Number(updated.percent) === percent;
 
-                        pushTimecodeToServer(params, function (serverOk) {
+                        var row = buildRow(item.hash, percent, time, duration, identity);
+                        pushRowToKinohub(row, function (serverOk) {
+                            if (item.sourceHash && item.sourceHash !== item.hash) {
+                                pushRowToKinohub(buildRow(item.sourceHash, percent, time, duration, identity));
+                            }
                             if (localOk && serverOk) noty(t('merge_done'));
                             else if (localOk) noty(t('merge_local'));
                             else noty(t('merge_none'));
