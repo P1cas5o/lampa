@@ -3,6 +3,9 @@
 (function() {
     'use strict';
 
+    // Не вантажити плагін двічі — інакше подвійні обробники і сильні лаги
+    if (window.lampac_cache_editor_plugin) return;
+
     // --- kinohub TimeCode server helpers (delete / set 100%) ---
     var KINOHUB_TC = 'https://kinohub.uk/';
 
@@ -178,7 +181,7 @@
 
 
     // ==========================================
-    // СТИЛІ РЕДАКТОРА (З АДАПТАЦІЄЮ ПІД МОБІЛЬНІ ТА БЕКДРОПИ) 1.0.3.0 — kinohub delete/100% на long-press таймкоду
+    // СТИЛІ РЕДАКТОРА (З АДАПТАЦІЄЮ ПІД МОБІЛЬНІ ТА БЕКДРОПИ) 1.0.4.0 — пришвидшено метадані таймкодів + kinohub long-press
     // ==========================================
     $('head').append('<style>' +
         '.cache-editor-module { width: 100%; height: 100%; display: flex; flex-direction: column; overflow: hidden; padding: 10px; box-sizing: border-box; }' +
@@ -234,8 +237,8 @@
             
             var action_busy = false;
             var search_query = '';
-            var render_limit = 60;
-            var PAGE_SIZE = 60;
+            var render_limit = 40;
+            var PAGE_SIZE = 40;
             var metaCache = {};
 
             this.create = function() {
@@ -382,39 +385,48 @@
             // ==========================================
             // ДЕШИФРУВАННЯ ТА ГЛИБОКИЙ ПОШУК МЕТАДАНИХ
             // ==========================================
-            this.findMetaForHash = function(hash) {
-                var hashStr = String(hash);
-                // Дефолтні значення на випадок, якщо реліз взагалі видалено з пам'яті
-                var meta = { title: 'Невідомий файл', bg: null, subtitle: 'Хеш: ' + hashStr };
+            // =========================================================
+            // Метадані для хешів — швидка версія
+            // Старий код на КОЖЕН хеш: перебір 20×N епізодів + скан усього localStorage
+            // → UI зависав на великих file_view. Тепер: одна мапа хеш→meta на сесію екрану.
+            // =========================================================
+            var hashMetaIndex = null; // { hash: {title, bg, subtitle} }
+            var cardsListCache = null;
 
-                // 1. Збираємо всі унікальні картки фільмів/серіалів із локальної пам'яті
+            this.invalidateMetaIndex = function() {
+                hashMetaIndex = null;
+                cardsListCache = null;
+                metaCache = {};
+            };
+
+            this.collectCardsOnce = function() {
+                if (cardsListCache) return cardsListCache;
                 var cards = [];
                 var addCard = function(c) {
                     if (!c || typeof c !== 'object') return;
                     cards.push(c);
-                    if (c.card) cards.push(c.card);
-                    if (c.movie) cards.push(c.movie);
+                    if (c.card && typeof c.card === 'object') cards.push(c.card);
+                    if (c.movie && typeof c.movie === 'object') cards.push(c.movie);
                 };
+                try {
+                    var hist = Lampa.Storage.get('history', []);
+                    if (Array.isArray(hist)) hist.forEach(addCard);
+                } catch (e) {}
+                try {
+                    var fav = Lampa.Storage.get('favorite', {});
+                    for (var fKey in fav) {
+                        if (Array.isArray(fav[fKey])) fav[fKey].forEach(addCard);
+                    }
+                } catch (e2) {}
+                try {
+                    var ov = Lampa.Storage.get('online_view', {});
+                    for (var oKey in ov) addCard(ov[oKey]);
+                } catch (e3) {}
+                try {
+                    var tv = Lampa.Storage.get('torrents_view', {});
+                    for (var tKey in tv) addCard(tv[tKey]);
+                } catch (e4) {}
 
-                // Збираємо з Історії
-                var hist = Lampa.Storage.get('history', []);
-                if (Array.isArray(hist)) hist.forEach(addCard);
-
-                // Збираємо з Обраного
-                var fav = Lampa.Storage.get('favorite', {});
-                for (var fKey in fav) {
-                    if (Array.isArray(fav[fKey])) fav[fKey].forEach(addCard);
-                }
-
-                // Збираємо з Онлайн переглядів
-                var ov = Lampa.Storage.get('online_view', {});
-                for (var oKey in ov) { addCard(ov[oKey]); }
-
-                // Збираємо з Торрентів
-                var tv = Lampa.Storage.get('torrents_view', {});
-                for (var tKey in tv) { addCard(tv[tKey]); }
-
-                // Дедуплікація за Назвами та ID
                 var uniqueCards = [];
                 var seenKeys = {};
                 cards.forEach(function(c) {
@@ -424,118 +436,85 @@
                         uniqueCards.push(c);
                     }
                 });
+                // Обмеження: занадто багато карток = занадто довгий індекс
+                if (uniqueCards.length > 400) uniqueCards = uniqueCards.slice(0, 400);
+                cardsListCache = uniqueCards;
+                return uniqueCards;
+            };
 
-                // 2. Метод А: Спроба розпізнати хеш за формулами Lampa.Utils.hash() (Перебір варіантів)
+            this.buildHashMetaIndex = function() {
+                if (hashMetaIndex) return hashMetaIndex;
+                var index = {};
+                var put = function(h, meta) {
+                    if (!h || index[h]) return;
+                    index[String(h)] = meta;
+                };
+                var uniqueCards = self.collectCardsOnce();
                 for (var i = 0; i < uniqueCards.length; i++) {
                     var card = uniqueCards[i];
-                    
-                    var origTitle = card.original_title || '';
-                    var origName = card.original_name || card.original_title || '';
-                    var localTitle = card.title || card.name || '';
+                    var imgPath = card.backdrop_path || card.poster_path;
+                    var bg = null;
+                    if (imgPath) bg = imgPath.indexOf('http') === 0 ? imgPath : 'https://image.tmdb.org/t/p/w300' + imgPath;
+                    var display = card.title || card.name || card.original_title || card.original_name || 'Без назви';
+                    var idLabel = card.id || 'Невідомо';
 
-                    // А. Перевірка Фільмів (по оригінальній та локальній назві)
-                    var checkMovieTitle = function(t) {
-                        if (!t) return false;
-                        if (localHash(t) === hashStr) {
-                            meta.title = card.title || card.name || t;
-                            meta.subtitle = 'Фільм (ID: ' + (card.id || 'Невідомо') + ')';
-                            var imgPath = card.backdrop_path || card.poster_path;
-                            if (imgPath) meta.bg = imgPath.indexOf('http') === 0 ? imgPath : 'https://image.tmdb.org/t/p/w300' + imgPath;
-                            return true;
+                    var titles = [];
+                    if (card.original_title) titles.push(card.original_title);
+                    if (card.original_name) titles.push(card.original_name);
+                    if (card.title) titles.push(card.title);
+                    if (card.name) titles.push(card.name);
+                    // unique titles
+                    var tSeen = {};
+                    var tList = [];
+                    titles.forEach(function(t) {
+                        if (t && !tSeen[t]) { tSeen[t] = true; tList.push(t); }
+                    });
+
+                    for (var ti = 0; ti < tList.length; ti++) {
+                        var t = tList[ti];
+                        // movie
+                        put(localHash(t), {
+                            title: display,
+                            bg: bg,
+                            subtitle: 'Фільм (ID: ' + idLabel + ')'
+                        });
+                        // serial progress style [1, ep, name]
+                        for (var ep = 1; ep <= 40; ep++) {
+                            put(localHash([1, ep, t].join('')), {
+                                title: display + ' (Серія ' + ep + ')',
+                                bg: bg,
+                                subtitle: 'Серіал (ID: ' + idLabel + ')'
+                            });
                         }
-                        return false;
-                    };
-                    if (checkMovieTitle(origTitle)) return meta;
-                    if (checkMovieTitle(localTitle)) return meta;
-
-                    // Б. Перевірка Серіалів (Загальний прогрес: 1 + серія + назва)
-                    // Шукаємо по епізодах від 1 до 50
-                    var checkSerialProgress = function(nameStr) {
-                        if (!nameStr) return false;
-                        for (var ep = 1; ep <= 50; ep++) {
-                            var checkStr = [1, ep, nameStr].join('');
-                            if (localHash(checkStr) === hashStr) {
-                                meta.title = (card.title || card.name || nameStr) + ' (Серія ' + ep + ')';
-                                meta.subtitle = 'Серіал (ID: ' + (card.id || 'Невідомо') + ')';
-                                var imgPath = card.backdrop_path || card.poster_path;
-                                if (imgPath) meta.bg = imgPath.indexOf('http') === 0 ? imgPath : 'https://image.tmdb.org/t/p/w300' + imgPath;
-                                return true;
+                        // standard Lampa episode hash: season + optional ':' + episode + title
+                        // seasons 0..15, episodes 1..40 (досить для UI, без зависань)
+                        for (var season = 0; season <= 15; season++) {
+                            for (var episode = 1; episode <= 40; episode++) {
+                                put(localHash([season, season > 10 ? ':' : '', episode, t].join('')), {
+                                    title: display + ' S' + season + 'E' + episode,
+                                    bg: bg,
+                                    subtitle: 'Серіал (ID: ' + idLabel + ')'
+                                });
                             }
-                        }
-                        return false;
-                    };
-                    if (checkSerialProgress(origName)) return meta;
-                    if (checkSerialProgress(localTitle)) return meta;
-
-                    // В. Перевірка конкретних Епізодів серіалів (сезон + роздільник + серія + назва)
-                    // Seasons 1-20, Episodes 1-60
-                    var checkSerialEpisodes = function(nameStr) {
-                        if (!nameStr) return false;
-                        for (var s = 1; s <= 20; s++) {
-                            var delimiter = s > 10 ? ':' : '';
-                            for (var e = 1; e <= 60; e++) {
-                                var checkStr = [s, delimiter, e, nameStr].join('');
-                                if (localHash(checkStr) === hashStr) {
-                                    meta.title = (card.title || card.name || nameStr) + ' (Сезон ' + s + ', Серія ' + e + ')';
-                                    meta.subtitle = 'Серіал (ID: ' + (card.id || 'Невідомо') + ')';
-                                    var imgPath = card.backdrop_path || card.poster_path;
-                                    if (imgPath) meta.bg = imgPath.indexOf('http') === 0 ? imgPath : 'https://image.tmdb.org/t/p/w300' + imgPath;
-                                    return true;
-                                }
-                            }
-                        }
-                        return false;
-                    };
-                    if (checkSerialEpisodes(origName)) return meta;
-                    if (checkSerialEpisodes(localTitle)) return meta;
-                }
-
-                // 3. Метод Б: Агресивний текстовий пошук у localStorage (для нетипових плагінів та балансерів)
-                for (var j = 0; j < localStorage.length; j++) {
-                    var key = localStorage.key(j);
-                    if (key === object.storage_key) continue;
-
-                    var val = localStorage.getItem(key);
-                    if (!val || val.indexOf(hashStr) === -1) continue;
-
-                    try {
-                        var parsed = JSON.parse(val);
-                        if (typeof parsed === 'object' && parsed !== null) {
-                            for (var mKey in parsed) {
-                                var movie = parsed[mKey];
-                                if (typeof movie === 'object' && movie !== null) {
-                                    var movieStr = JSON.stringify(movie);
-                                    if (movieStr.indexOf(hashStr) !== -1 || String(movie.id) === hashStr) {
-                                        var title = movie.title || movie.name || movie.original_title || (movie.movie && (movie.movie.title || movie.movie.name));
-                                        if (title) {
-                                            meta.title = title;
-                                            var source = key === 'online_view' ? 'Онлайн' : (key === 'torrents_view' ? 'Торрент' : (key === 'history' ? 'Історія' : 'Кеш'));
-                                            meta.subtitle = source + ' (ID: ' + (movie.id || mKey) + ')';
-                                            var imgPath = movie.backdrop_path || movie.poster_path || (movie.movie && movie.movie.backdrop_path);
-                                            if (imgPath) {
-                                                meta.bg = imgPath.indexOf('http') === 0 ? imgPath : 'https://image.tmdb.org/t/p/w300' + imgPath;
-                                            }
-                                            return meta;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } catch(e) {
-                        if (hashStr.indexOf('http') === 0 && meta.title === 'Невідомий файл') {
-                            try {
-                                var parts = hashStr.split('/');
-                                meta.title = decodeURIComponent(parts[parts.length - 1] || parts[parts.length - 2]);
-                            } catch(err) {}
                         }
                     }
                 }
-
-                return meta;
+                hashMetaIndex = index;
+                return index;
             };
 
-            // Кешування результатів пошуку метаданих, щоб не перераховувати хеші
-            // повторно при пагінації/пошуку одного й того ж списку таймкодів
+            this.findMetaForHash = function(hash) {
+                var hashStr = String(hash);
+                var index = self.buildHashMetaIndex();
+                if (index[hashStr]) {
+                    var m = index[hashStr];
+                    return { title: m.title, bg: m.bg, subtitle: m.subtitle };
+                }
+                // Швидкий fallback — без скану всього localStorage
+                return { title: 'Невідомий файл', bg: null, subtitle: 'Хеш: ' + hashStr };
+            };
+
+            // Кешування результатів пошуку метаданих
             var getMeta = function(k) {
                 if (!metaCache[k]) metaCache[k] = self.findMetaForHash(k);
                 return metaCache[k];
@@ -673,7 +652,7 @@
                             toDelete.forEach(function(k) {
                                 trashItems[k] = parsedObj[k];
                                 delete parsedObj[k];
-                                delete metaCache[k];
+                                delete metaCache[k]; try { if (hashMetaIndex) delete hashMetaIndex[k]; } catch (eHM) {}
                             });
                             localStorage.setItem(object.storage_key, JSON.stringify(parsedObj));
                             pushToTrash({ type: 'json_bulk', label: 'Масове видалення (' + toDelete.length + ')', sizeBytes: freedBytes, payload: { storageKey: object.storage_key, items: trashItems } });
